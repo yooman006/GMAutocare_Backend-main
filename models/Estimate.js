@@ -29,6 +29,13 @@ const estimateSchema = new mongoose.Schema({
   estimateDate: { type: Date, required: true },
   items: [estimateItemSchema],
   services: [estimateServiceSchema],
+  // Payment method, same choices as a bill (printed on the estimate like on the bill)
+  paymentMethod: { type: String, enum: ['cash', 'online', 'both'], default: 'cash' },
+  paymentDetails: {
+    cashAmount: { type: Number, default: 0 },
+    onlineAmount: { type: Number, default: 0 },
+    onlineReference: { type: String, default: null }
+  },
   itemsTotal: { type: Number, required: true, min: 0, default: 0 },
   servicesTotal: { type: Number, required: true, min: 0, default: 0 },
   grandTotal: { type: Number, required: true, min: 0, default: 0 }
