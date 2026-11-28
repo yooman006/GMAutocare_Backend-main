@@ -5,6 +5,7 @@ const compression = require("compression");
 require("dotenv").config();
 
 const invoiceStore = require("./services/invoiceStore");
+const estimateStore = require("./services/estimateStore");
 
 const app = express();
 
@@ -26,6 +27,8 @@ mongoose
       // so the first bill after a restart is fast.
       await invoiceStore.warmUp();
       console.log("Invoice store ready");
+      await estimateStore.warmUp();
+      console.log("Estimate store ready");
     } catch (err) {
       console.error("Invoice store warm-up failed (will retry on first request):", err.message);
     }
@@ -42,6 +45,7 @@ const invoiceRoutes = require("./routes/invoiceRoutes");
 const expenseRouter = require('./routes/expenseRoute');
 const payment = require('./routes/paymentRoute')
 const stock = require('./routes/tyrePurchasesRoute')
+const estimateRoutes = require('./routes/estimateRoutes')
 // === Route Middleware ===
 app.use("/api/tires", tireRoutes);
 app.use("/api/admin", adminRoutes);
@@ -49,6 +53,7 @@ app.use("/api/invoices", invoiceRoutes);
 app.use("/api/expenses",expenseRouter);
 app.use("/api/payment",payment);
 app.use("/api/stock",stock);
+app.use("/api/estimates", estimateRoutes);
 
 // === Root Route ===
 app.get("/", (req, res) => {
