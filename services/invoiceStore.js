@@ -199,6 +199,15 @@ async function takeNextNumber() {
   return formatInvoiceNumber(c.seq);
 }
 
+// After deleting a bill: if it had the latest number, step the counter back by one so the
+// next bill reuses that number. Atomic: does nothing if another bill has taken a newer number.
+async function releaseNumberIfLatest(invoiceNumber) {
+  const n = parseInvoiceNumber(invoiceNumber);
+  if (!n || formatInvoiceNumber(n) !== invoiceNumber) return false;
+  const r = await Counter.updateOne({ _id: COUNTER_ID, seq: n }, { $inc: { seq: -1 } });
+  return r.modifiedCount === 1;
+}
+
 // Make sure the current year's collection exists before the first bill of the day/year
 async function warmUp() {
   await getYearModel(invoiceYear(new Date()));
@@ -220,6 +229,7 @@ module.exports = {
   updateManyAll,
   peekNextNumber,
   takeNextNumber,
+  releaseNumberIfLatest,
   syncCounter,
   warmUp
 };

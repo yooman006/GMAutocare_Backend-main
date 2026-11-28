@@ -82,11 +82,18 @@ router.get('/regular-customers', async (req, res) => {
       ]
     );
 
+    // Optional paging (?page=1&limit=15): return only that page of invoices plus the total
+    const limit = parseInt(req.query.limit) || null;
+    const page = Math.max(parseInt(req.query.page) || 1, 1);
+    const total = result.reduce((sum, c) => sum + c.count, 0);
+
     const customerNames = result.map(c => c._id);
     const invoices = customerNames.length
       ? await store.findAll({
         filter: { customerName: { $in: customerNames } },
-        sort: { invoiceDate: -1 },
+        sort: limit ? { invoiceDate: -1, createdAt: -1 } : { invoiceDate: -1 },
+        skip: limit ? (page - 1) * limit : 0,
+        limit,
         projection: projectionFor(req)
       })
       : [];
@@ -94,12 +101,16 @@ router.get('/regular-customers', async (req, res) => {
     res.json({
       success: true,
       count: invoices.length,
+      ...(limit ? { total, page, totalPages: Math.ceil(total / limit) } : {}),
       invoices,
-      customerStats: result.map(c => ({
-        name: c._id,
-        totalInvoices: c.count,
-        latestDate: c.latestDate
-      }))
+      // Per-customer stats only in the full (unpaged) response, to keep pages small
+      ...(limit ? {} : {
+        customerStats: result.map(c => ({
+          name: c._id,
+          totalInvoices: c.count,
+          latestDate: c.latestDate
+        }))
+      })
     });
   } catch (error) {
     console.error('Error fetching regular customers:', error);
@@ -690,6 +701,9 @@ router.delete('/delete/:invoiceNumber', async (req, res) => {
     }
 
     await found.Model.deleteOne({ _id: found.invoice._id });
+    // If this was the latest bill, its number is reused by the next bill (same as the old system),
+    // so deleting the most recent bill does not leave a gap in the invoice series.
+    await store.releaseNumberIfLatest(req.params.invoiceNumber);
     res.json({ message: 'Invoice deleted successfully' });
   } catch (error) {
     console.error('Error deleting invoice:', error);
