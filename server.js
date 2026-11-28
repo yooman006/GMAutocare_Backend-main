@@ -1,21 +1,35 @@
 const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
+const compression = require("compression");
 require("dotenv").config();
+
+const invoiceStore = require("./services/invoiceStore");
 
 const app = express();
 
 // === Middleware ===
+app.use(compression()); // gzip responses (invoice lists are much smaller over the network)
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "5mb" })); // larger limit for bulk tyre upload
 
 // === MongoDB Connection ===
 mongoose
   .connect(process.env.MONGO_URI, {
-    useNewUrlParser: true,
-    useUnifiedTopology: true,
+    maxPoolSize: 20,
+    serverSelectionTimeoutMS: 10000,
   })
-  .then(() => console.log("MongoDB connected"))
+  .then(async () => {
+    console.log("MongoDB connected");
+    try {
+      // Create this year's invoice collection (with indexes) and sync the invoice counter,
+      // so the first bill after a restart is fast.
+      await invoiceStore.warmUp();
+      console.log("Invoice store ready");
+    } catch (err) {
+      console.error("Invoice store warm-up failed (will retry on first request):", err.message);
+    }
+  })
   .catch((err) => {
     console.error("❌ MongoDB connection error:", err);
     process.exit(1); // Exit on DB failure
@@ -39,6 +53,11 @@ app.use("/api/stock",stock);
 // === Root Route ===
 app.get("/", (req, res) => {
   res.send("🚀 GM AutoCare API is running");
+});
+
+// Lightweight health check (can be used by Azure to keep the app warm)
+app.get("/health", (req, res) => {
+  res.json({ ok: true, db: mongoose.connection.readyState === 1 });
 });
 
 // === 404 Handler ===

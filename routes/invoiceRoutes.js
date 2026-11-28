@@ -1,95 +1,99 @@
 // routes/invoiceRoutes.js
+//
+// Same URLs and response shapes as before. Differences are internal:
+//  - Existing bills are read from the original "invoices" collection (unchanged).
+//  - New bills are saved into the year collection for their invoice date (invoices_2026, ...).
+//  - Invoice numbers come from an atomic counter (no more scanning every invoice).
+//  - Queries return plain objects (lean), and list screens can ask for summary fields only.
 const express = require('express');
 const router = express.Router();
-const Invoice = require('../models/Invoice');
+const store = require('../services/invoiceStore');
 
-// === ADD DEBUG MIDDLEWARE FOR THIS ROUTER ===
-router.use((req, res, next) => {
-  console.log(`📋 Invoice Route: ${req.method} ${req.path}`);
-  next();
-});
+// Fields needed by list screens (customer list table, billing autofill). Line items are left out;
+// they are loaded when a single invoice is opened.
+const SUMMARY_FIELDS = {
+  invoiceNumber: 1, customerName: 1, customerPhone: 1, customerGST: 1, carModel: 1, carNumber: 1,
+  usageReading: 1, invoiceDate: 1, grandTotal: 1, totalAmount: 1, paymentMethod: 1, paymentDetails: 1,
+  isPending: 1, pendingAmount: 1, createdAt: 1
+};
+
+function projectionFor(req) {
+  return req.query.fields === 'summary' ? SUMMARY_FIELDS : null;
+}
+
+function escapeRegex(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsInsensitive(text) {
+  return { $regex: escapeRegex(text.trim()), $options: 'i' };
+}
+
+// Optional filters for /list (used by the customer list search instead of downloading every invoice)
+function buildListFilter(query) {
+  const filter = {};
+  if (query.name && query.name.trim()) filter.customerName = containsInsensitive(query.name);
+  if (query.phone && query.phone.trim()) filter.customerPhone = containsInsensitive(query.phone);
+  if (query.carNumber && query.carNumber.trim()) filter.carNumber = containsInsensitive(query.carNumber);
+  if (query.date && /^\d{4}-\d{2}-\d{2}$/.test(query.date)) {
+    const start = new Date(`${query.date}T00:00:00.000Z`);
+    const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+    filter.invoiceDate = { $gte: start, $lt: end };
+  }
+  return filter;
+}
 
 // === SPECIFIC ROUTES FIRST (before parameter routes) ===
 
-
-// Get next invoice number
+// Get next invoice number (preview; the number is reserved when the bill is saved)
 router.get('/next-number', async (req, res) => {
-  console.log('🔢 Next number route hit');
   try {
-    // Get all invoices and sort them properly to find the highest number
-    const allInvoices = await Invoice.find({}).sort({ createdAt: -1 }); // or invoiceDate: -1
-
-    let highestNumber = 0;
-
-    allInvoices.forEach(invoice => {
-      if (invoice.invoiceNumber && invoice.invoiceNumber.startsWith('SVK-')) {
-        const numberPart = invoice.invoiceNumber.replace('SVK-', '');
-        const currentNumber = parseInt(numberPart);
-        if (!isNaN(currentNumber) && currentNumber > highestNumber) {
-          highestNumber = currentNumber;
-        }
-      }
-    });
-
-    const nextNumber = highestNumber + 1;
-    const paddedNumber = nextNumber.toString().padStart(4, '0'); // Changed to 4 digits for 1000+
-    const invoiceNumber = `SVK-${paddedNumber}`;
-
-    console.log(`✅ Next invoice number: ${invoiceNumber} (from highest: ${highestNumber})`);
-
+    const { invoiceNumber, nextNumber } = await store.peekNextNumber();
     res.json({ invoiceNumber, nextNumber });
   } catch (error) {
     console.error('Error getting next invoice number:', error);
     res.status(500).json({ error: 'Failed to get next invoice number' });
   }
 });
-// Get regular customers - MOVED TO TOP PRIORITY
+
+// Get regular customers
 router.get('/regular-customers', async (req, res) => {
-  console.log('👥 Regular customers route hit');
   try {
     const minInvoices = parseInt(req.query.minInvoices) || 3;
-    console.log(`📊 Fetching customers with min ${minInvoices} invoices`);
 
-    // Get customers with minimum invoice count and their latest invoices
-    const result = await Invoice.aggregate([
-      {
-        $group: {
-          _id: '$customerName',
-          count: { $sum: 1 },
-          latestInvoice: { $last: '$$ROOT' }
-        }
-      },
-      {
-        $match: {
-          count: { $gte: minInvoices },
-          '_id': { $ne: null } // Exclude null customer names
-        }
-      },
-      { $sort: { count: -1 } }
-    ]);
+    const result = await store.aggregateAll(
+      [
+        { $match: { customerName: { $ne: null } } },
+        { $project: { customerName: 1, invoiceDate: 1 } }
+      ],
+      [
+        { $group: { _id: '$customerName', count: { $sum: 1 }, latestDate: { $max: '$invoiceDate' } } },
+        { $match: { count: { $gte: minInvoices } } },
+        { $sort: { count: -1 } }
+      ]
+    );
 
-    console.log(`✅ Found ${result.length} regular customers`);
-
-    // Get all invoices for these customers
     const customerNames = result.map(c => c._id);
-    const invoices = await Invoice.find({
-      customerName: { $in: customerNames }
-    }).sort({ invoiceDate: -1 });
-
-    console.log(`✅ Found ${invoices.length} invoices for regular customers`);
+    const invoices = customerNames.length
+      ? await store.findAll({
+        filter: { customerName: { $in: customerNames } },
+        sort: { invoiceDate: -1 },
+        projection: projectionFor(req)
+      })
+      : [];
 
     res.json({
       success: true,
       count: invoices.length,
-      invoices: invoices,
+      invoices,
       customerStats: result.map(c => ({
         name: c._id,
         totalInvoices: c.count,
-        latestDate: c.latestInvoice.invoiceDate
+        latestDate: c.latestDate
       }))
     });
   } catch (error) {
-    console.error('❌ Error fetching regular customers:', error);
+    console.error('Error fetching regular customers:', error);
     res.status(500).json({
       success: false,
       error: 'Failed to fetch regular customers',
@@ -99,21 +103,20 @@ router.get('/regular-customers', async (req, res) => {
 });
 
 // Get invoices list
+//   ?page=1&limit=15        paginated (limit=all for everything)
+//   &fields=summary         only the fields list screens need
+//   &name=&phone=&date=&carNumber=   optional search filters
 router.get('/list', async (req, res) => {
-  console.log('📋 List route hit');
   try {
     const page = parseInt(req.query.page) || 1;
     const limit = req.query.limit === 'all' ? null : parseInt(req.query.limit) || 10;
+    const skip = limit ? (page - 1) * limit : 0;
+    const filter = buildListFilter(req.query);
 
-    let invoicesQuery = Invoice.find().sort({ createdAt: -1 });
-
-    if (limit) {
-      const skip = (page - 1) * limit;
-      invoicesQuery = invoicesQuery.skip(skip).limit(limit);
-    }
-
-    const invoices = await invoicesQuery;
-    const total = await Invoice.countDocuments();
+    const [invoices, total] = await Promise.all([
+      store.findAll({ filter, sort: { createdAt: -1 }, skip, limit, projection: projectionFor(req) }),
+      store.countAll(filter)
+    ]);
 
     res.json({
       invoices,
@@ -129,7 +132,6 @@ router.get('/list', async (req, res) => {
 
 // Get payment summary report
 router.get('/reports/payment-summary', async (req, res) => {
-  console.log('📊 Payment summary route hit');
   try {
     const { startDate, endDate } = req.query;
 
@@ -143,22 +145,24 @@ router.get('/reports/payment-summary', async (req, res) => {
       };
     }
 
-    const pipeline = [
-      { $match: dateFilter },
-      {
-        $group: {
-          _id: '$paymentMethod',
-          totalAmount: { $sum: '$grandTotal' },
-          totalCash: { $sum: '$paymentDetails.cashAmount' },
-          totalOnline: { $sum: '$paymentDetails.onlineAmount' },
-          count: { $sum: 1 }
+    const paymentSummary = await store.aggregateAll(
+      [
+        { $match: dateFilter },
+        { $project: { paymentMethod: 1, grandTotal: 1, paymentDetails: 1 } }
+      ],
+      [
+        {
+          $group: {
+            _id: '$paymentMethod',
+            totalAmount: { $sum: '$grandTotal' },
+            totalCash: { $sum: '$paymentDetails.cashAmount' },
+            totalOnline: { $sum: '$paymentDetails.onlineAmount' },
+            count: { $sum: 1 }
+          }
         }
-      }
-    ];
+      ]
+    );
 
-    const paymentSummary = await Invoice.aggregate(pipeline);
-
-    // Calculate overall totals
     const overallTotals = paymentSummary.reduce((acc, curr) => {
       acc.totalAmount += curr.totalAmount;
       acc.totalCash += curr.totalCash;
@@ -180,12 +184,12 @@ router.get('/reports/payment-summary', async (req, res) => {
 
 // Get pending invoices list
 router.get('/pending/list', async (req, res) => {
-  console.log('⏳ Pending list route hit');
   try {
-    const pendingInvoices = await Invoice.find({
-      isPending: true,
-      pendingAmount: { $gt: 0 }
-    }).sort({ invoiceDate: -1 });
+    const pendingInvoices = await store.findAll({
+      filter: { isPending: true, pendingAmount: { $gt: 0 } },
+      sort: { invoiceDate: -1 },
+      projection: projectionFor(req)
+    });
 
     res.json({
       count: pendingInvoices.length,
@@ -200,40 +204,32 @@ router.get('/pending/list', async (req, res) => {
 
 // Get cars usage summary
 router.get('/cars/usage-summary', async (req, res) => {
-  console.log('🚗 Cars usage summary route hit');
   try {
-    const pipeline = [
-      {
-        $match: {
-          carNumber: { $ne: null, $ne: '' },
-          usageReading: { $ne: null }
+    const carsWithReadings = await store.aggregateAll(
+      [
+        { $match: { carNumber: { $nin: [null, ''] }, usageReading: { $ne: null } } },
+        {
+          $project: {
+            carNumber: 1, customerName: 1, carModel: 1, invoiceNumber: 1, invoiceDate: 1, usageReading: 1
+          }
         }
-      },
-      {
-        $sort: { invoiceDate: -1 }
-      },
-      {
-        $group: {
-          _id: '$carNumber',
-          latestInvoice: { $first: '$$ROOT' }
-        }
-      },
-      {
-        $project: {
-          carNumber: '$_id',
-          customerName: '$latestInvoice.customerName',
-          carModel: '$latestInvoice.carModel',
-          invoiceNumber: '$latestInvoice.invoiceNumber',
-          invoiceDate: '$latestInvoice.invoiceDate',
-          latestReading: '$latestInvoice.usageReading'
-        }
-      },
-      {
-        $sort: { invoiceDate: -1 }
-      }
-    ];
-
-    const carsWithReadings = await Invoice.aggregate(pipeline);
+      ],
+      [
+        { $sort: { invoiceDate: -1 } },
+        { $group: { _id: '$carNumber', latestInvoice: { $first: '$$ROOT' } } },
+        {
+          $project: {
+            carNumber: '$_id',
+            customerName: '$latestInvoice.customerName',
+            carModel: '$latestInvoice.carModel',
+            invoiceNumber: '$latestInvoice.invoiceNumber',
+            invoiceDate: '$latestInvoice.invoiceDate',
+            latestReading: '$latestInvoice.usageReading'
+          }
+        },
+        { $sort: { invoiceDate: -1 } }
+      ]
+    );
 
     res.json({
       totalCars: carsWithReadings.length,
@@ -245,26 +241,25 @@ router.get('/cars/usage-summary', async (req, res) => {
   }
 });
 
-// === SEARCH AND USAGE ROUTES (with parameters but specific patterns) ===
+// === SEARCH AND USAGE ROUTES ===
 
 // Search invoices
 router.get('/search/:query', async (req, res) => {
-  console.log(`🔍 Search route hit with query: ${req.params.query}`);
   try {
     const query = req.params.query;
-    const invoices = await Invoice.find({
-      $or: [
-        { invoiceNumber: { $regex: query, $options: 'i' } },
-        { customerName: { $regex: query, $options: 'i' } },
-        { customerPhone: { $regex: query, $options: 'i' } },
-        { customerGST: { $regex: query, $options: 'i' } },
-        { carNumber: { $regex: query, $options: 'i' } },
-        { carModel: { $regex: query, $options: 'i' } },
-        { 'paymentDetails.onlineReference': { $regex: query, $options: 'i' } },
-        { usageReading: isNaN(query) ? null : Number(query) }
-      ]
-    }).sort({ createdAt: -1 });
+    const rx = containsInsensitive(query);
+    const or = [
+      { invoiceNumber: rx },
+      { customerName: rx },
+      { customerPhone: rx },
+      { customerGST: rx },
+      { carNumber: rx },
+      { carModel: rx },
+      { 'paymentDetails.onlineReference': rx }
+    ];
+    if (query.trim() !== '' && !isNaN(query)) or.push({ usageReading: Number(query) });
 
+    const invoices = await store.findAll({ filter: { $or: or }, sort: { createdAt: -1 } });
     res.json(invoices);
   } catch (error) {
     console.error('Error searching invoices:', error);
@@ -272,18 +267,17 @@ router.get('/search/:query', async (req, res) => {
   }
 });
 
+const USAGE_FIELDS = { invoiceNumber: 1, invoiceDate: 1, usageReading: 1, customerName: 1, carModel: 1 };
+
 // Get usage readings for a specific car
 router.get('/usage/:carNumber', async (req, res) => {
-  console.log(`🚗 Usage route hit for car: ${req.params.carNumber}`);
   try {
     const carNumber = req.params.carNumber;
-
-    const invoices = await Invoice.find({
-      carNumber: carNumber,
-      usageReading: { $ne: null }
-    })
-      .select('invoiceNumber invoiceDate usageReading customerName carModel')
-      .sort({ invoiceDate: -1 });
+    const invoices = await store.findAll({
+      filter: { carNumber, usageReading: { $ne: null } },
+      sort: { invoiceDate: -1 },
+      projection: USAGE_FIELDS
+    });
 
     if (!invoices.length) {
       return res.status(404).json({ error: 'No usage readings found for this car number' });
@@ -302,16 +296,14 @@ router.get('/usage/:carNumber', async (req, res) => {
 
 // Get latest usage reading for a car
 router.get('/usage/:carNumber/latest', async (req, res) => {
-  console.log(`🚗 Latest usage route hit for car: ${req.params.carNumber}`);
   try {
     const carNumber = req.params.carNumber;
-
-    const latestInvoice = await Invoice.findOne({
-      carNumber: carNumber,
-      usageReading: { $ne: null }
-    })
-      .select('invoiceNumber invoiceDate usageReading customerName carModel')
-      .sort({ invoiceDate: -1 });
+    const [latestInvoice] = await store.findAll({
+      filter: { carNumber, usageReading: { $ne: null } },
+      sort: { invoiceDate: -1 },
+      limit: 1,
+      projection: USAGE_FIELDS
+    });
 
     if (!latestInvoice) {
       return res.status(404).json({ error: 'No usage readings found for this car number' });
@@ -331,21 +323,16 @@ router.get('/usage/:carNumber/latest', async (req, res) => {
   }
 });
 
-// === PARAMETER ROUTES LAST (these catch-all patterns) ===
+// === PARAMETER ROUTES LAST ===
 
-// Get invoice by number - MOVED TO END
+// Get invoice by number (looks in the year collections and the original collection)
 router.get('/:invoiceNumber', async (req, res) => {
-  console.log(`📄 Individual invoice route hit: ${req.params.invoiceNumber}`);
   try {
-    const invoice = await Invoice.findOne({
-      invoiceNumber: req.params.invoiceNumber
-    });
-
-    if (!invoice) {
+    const found = await store.locate(req.params.invoiceNumber);
+    if (!found) {
       return res.status(404).json({ error: 'Invoice not found' });
     }
-
-    res.json(invoice);
+    res.json(found.invoice);
   } catch (error) {
     console.error('Error fetching invoice:', error);
     res.status(500).json({ error: 'Failed to fetch invoice' });
@@ -354,7 +341,7 @@ router.get('/:invoiceNumber', async (req, res) => {
 
 // === POST/PUT/PATCH/DELETE ROUTES ===
 
-// 🔥 HELPER FUNCTION: Process payment details based on payment method
+// Process payment details based on payment method
 function processPaymentDetails(paymentMethod, grandTotal, paymentDetails = {}) {
   const result = {
     cashAmount: 0,
@@ -369,18 +356,18 @@ function processPaymentDetails(paymentMethod, grandTotal, paymentDetails = {}) {
     case 'online':
       result.onlineAmount = parseFloat(grandTotal.toFixed(2));
       break;
-    case 'both':
+    case 'both': {
       result.cashAmount = paymentDetails.cashAmount || 0;
       result.onlineAmount = paymentDetails.onlineAmount || 0;
-      
-      // 🔥 FIXED: Better validation with rounding tolerance
+
       const totalPayment = parseFloat((result.cashAmount + result.onlineAmount).toFixed(2));
       const expectedTotal = parseFloat(grandTotal.toFixed(2));
-      
+
       if (Math.abs(totalPayment - expectedTotal) > 0.01) {
         throw new Error(`Payment amounts (Cash: ${result.cashAmount}, Online: ${result.onlineAmount}) must equal grand total: ${expectedTotal}`);
       }
       break;
+    }
     default:
       throw new Error('Invalid payment method');
   }
@@ -388,12 +375,14 @@ function processPaymentDetails(paymentMethod, grandTotal, paymentDetails = {}) {
   return result;
 }
 
-// Create new invoice
+const MAX_NUMBER_ATTEMPTS = 3;
+
+// Create new invoice -> saved in the year collection of its invoice date.
+// The invoice number is assigned here atomically (the number sent by the browser is only a preview),
+// and returned in the response.
 router.post('/create', async (req, res) => {
-  console.log('➕ Create invoice route hit');
   try {
     const {
-      invoiceNumber,
       customerName,
       customerPhone,
       carModel,
@@ -413,11 +402,6 @@ router.post('/create', async (req, res) => {
       grandTotal
     } = req.body;
 
-    const existingInvoice = await Invoice.findOne({ invoiceNumber });
-    if (existingInvoice) {
-      return res.status(400).json({ error: 'Invoice number already exists' });
-    }
-
     let processedPaymentDetails;
     try {
       processedPaymentDetails = processPaymentDetails(paymentMethod, grandTotal, paymentDetails);
@@ -425,43 +409,56 @@ router.post('/create', async (req, res) => {
       return res.status(400).json({ error: error.message });
     }
 
-    // 🔥 ADDED: GST Validation to ensure consistency
-    const expectedCGST = parseFloat((totalAmount * 0.09).toFixed(2));
-    const expectedSGST = parseFloat((totalAmount * 0.09).toFixed(2));
-    const expectedGrandTotal = parseFloat((totalAmount + expectedCGST + expectedSGST).toFixed(2));
+    const YearInvoice = await store.getYearModel(store.invoiceYear(invoiceDate));
 
-    // Check for GST calculation mismatches
-    if (Math.abs(grandTotal - expectedGrandTotal) > 0.01) {
-      console.warn(`⚠️ GST calculation mismatch. Frontend: ${grandTotal}, Expected: ${expectedGrandTotal}`);
+    for (let attempt = 1; attempt <= MAX_NUMBER_ATTEMPTS; attempt++) {
+      const invoiceNumber = await store.takeNextNumber();
+
+      // Safety net: never reuse a number that already exists in any collection
+      if (await store.locate(invoiceNumber, { projection: { _id: 1 } })) {
+        await store.syncCounter();
+        continue;
+      }
+
+      const newInvoice = new YearInvoice({
+        invoiceNumber,
+        customerName,
+        customerPhone,
+        carModel,
+        carNumber,
+        usageReading,
+        customerGST,
+        paymentMethod,
+        paymentDetails: processedPaymentDetails,
+        invoiceDate: new Date(invoiceDate),
+        items,
+        services,
+        itemsSubtotal: itemsSubtotal || 0,
+        servicesSubtotal: servicesSubtotal || 0,
+        totalAmount,
+        cgstAmount: cgstAmount || 0,
+        sgstAmount: sgstAmount || 0,
+        grandTotal,
+        createdAt: new Date()
+      });
+
+      try {
+        await newInvoice.save();
+      } catch (error) {
+        if (error.code === 11000 && attempt < MAX_NUMBER_ATTEMPTS) {
+          await store.syncCounter();
+          continue;
+        }
+        throw error;
+      }
+
+      return res.status(201).json({
+        message: 'Invoice created successfully',
+        invoice: newInvoice
+      });
     }
 
-    const newInvoice = new Invoice({
-      invoiceNumber,
-      customerName,
-      customerPhone,
-      carModel,
-      carNumber,
-      usageReading,
-      customerGST,
-      paymentMethod,
-      paymentDetails: processedPaymentDetails,
-      invoiceDate: new Date(invoiceDate),
-      items,
-      services,
-      itemsSubtotal: itemsSubtotal || 0,
-      servicesSubtotal: servicesSubtotal || 0,
-      totalAmount,
-      cgstAmount: cgstAmount || 0,
-      sgstAmount: sgstAmount || 0,
-      grandTotal,
-      createdAt: new Date()
-    });
-
-    await newInvoice.save();
-    res.status(201).json({ 
-      message: 'Invoice created successfully', 
-      invoice: newInvoice 
-    });
+    res.status(500).json({ error: 'Could not assign an invoice number, please try again' });
   } catch (error) {
     console.error('Error creating invoice:', error);
     if (error.name === 'ValidationError') {
@@ -474,39 +471,36 @@ router.post('/create', async (req, res) => {
 
 // Update invoice by invoiceNumber
 router.put('/update/:invoiceNumber', async (req, res) => {
-  console.log(`✏️ Update invoice route hit: ${req.params.invoiceNumber}`);
   try {
     const updateData = { ...req.body };
     const { bulkUpdate } = updateData;
-    
+
+    const found = await store.locate(req.params.invoiceNumber);
+    if (!found) {
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+    const { Model, invoice: existingInvoice } = found;
+
     if (bulkUpdate) {
       const { customerName, updatePhone, updateGST } = bulkUpdate;
       const bulkUpdates = {};
-      
+
       if (updatePhone && updateData.customerPhone) {
         bulkUpdates.customerPhone = updateData.customerPhone;
       }
       if (updateGST && updateData.customerGST) {
         bulkUpdates.customerGST = updateData.customerGST;
       }
-      
+
       if (Object.keys(bulkUpdates).length > 0) {
-        await Invoice.updateMany(
-          { customerName },
-          { $set: bulkUpdates }
-        );
+        await store.updateManyAll({ customerName }, { $set: bulkUpdates });
       }
     }
 
     if (updateData.paymentMethod || updateData.paymentDetails) {
-      const existingInvoice = await Invoice.findOne({ invoiceNumber: req.params.invoiceNumber });
-      if (!existingInvoice) {
-        return res.status(404).json({ error: 'Invoice not found' });
-      }
-      
       const grandTotal = updateData.grandTotal || existingInvoice.grandTotal;
       const paymentMethod = updateData.paymentMethod || existingInvoice.paymentMethod;
-      
+
       try {
         updateData.paymentDetails = processPaymentDetails(paymentMethod, grandTotal, updateData.paymentDetails);
       } catch (error) {
@@ -519,7 +513,6 @@ router.put('/update/:invoiceNumber', async (req, res) => {
       updateData.servicesSubtotal = (updateData.services || []).reduce((sum, service) => sum + (service.totalAmount || 0), 0);
       updateData.totalAmount = updateData.itemsSubtotal + updateData.servicesSubtotal;
 
-      // 🔥 FIXED: Consistent 9% GST calculation for both items and services
       updateData.itemsCgstAmount = parseFloat((updateData.itemsSubtotal * 0.09).toFixed(2));
       updateData.itemsSgstAmount = parseFloat((updateData.itemsSubtotal * 0.09).toFixed(2));
       updateData.servicesCgstAmount = parseFloat((updateData.servicesSubtotal * 0.09).toFixed(2));
@@ -530,7 +523,7 @@ router.put('/update/:invoiceNumber', async (req, res) => {
       updateData.grandTotal = parseFloat((updateData.totalAmount + updateData.cgstAmount + updateData.sgstAmount).toFixed(2));
     }
 
-    const invoice = await Invoice.findOneAndUpdate(
+    const invoice = await Model.findOneAndUpdate(
       { invoiceNumber: req.params.invoiceNumber },
       updateData,
       { new: true, runValidators: true }
@@ -543,13 +536,12 @@ router.put('/update/:invoiceNumber', async (req, res) => {
     let message = 'Invoice updated successfully';
     if (bulkUpdate) {
       message += ' (with bulk customer updates)';
-      
-      const customerInvoices = await Invoice.find({ customerName: invoice.customerName });
-      return res.json({ 
+      const updatedInvoicesCount = await store.countAll({ customerName: invoice.customerName });
+      return res.json({
         message,
         invoice,
         bulkUpdateDetails: {
-          updatedInvoicesCount: customerInvoices.length,
+          updatedInvoicesCount,
           customerName: invoice.customerName
         }
       });
@@ -558,53 +550,51 @@ router.put('/update/:invoiceNumber', async (req, res) => {
     res.json({ message, invoice });
   } catch (error) {
     console.error('Error updating invoice:', error);
-    
+
     if (error.name === 'ValidationError') {
       const errors = Object.values(error.errors).map(err => err.message);
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: 'Validation failed',
-        details: errors 
+        details: errors
       });
     }
-    
-    res.status(500).json({ 
+
+    res.status(500).json({
       error: 'Failed to update invoice',
-      details: error.message 
+      details: error.message
     });
   }
 });
 
 // Update payment details for an existing invoice
 router.patch('/:invoiceNumber/payment', async (req, res) => {
-  console.log(`💰 Payment update route hit: ${req.params.invoiceNumber}`);
   try {
     const { invoiceNumber } = req.params;
     const { paymentMethod, paymentDetails } = req.body;
 
-    const existingInvoice = await Invoice.findOne({ invoiceNumber });
-    if (!existingInvoice) {
+    const found = await store.locate(invoiceNumber);
+    if (!found) {
       return res.status(404).json({ error: 'Invoice not found' });
     }
 
     let processedPaymentDetails;
     try {
-      // 🔥 FIXED: Use proper rounding for payment amounts
-      processedPaymentDetails = processPaymentDetails(paymentMethod, existingInvoice.grandTotal, paymentDetails);
+      processedPaymentDetails = processPaymentDetails(paymentMethod, found.invoice.grandTotal, paymentDetails);
     } catch (error) {
       return res.status(400).json({ error: error.message });
     }
 
-    const invoice = await Invoice.findOneAndUpdate(
+    const invoice = await found.Model.findOneAndUpdate(
       { invoiceNumber },
-      { 
+      {
         paymentMethod,
         paymentDetails: processedPaymentDetails
       },
       { new: true, runValidators: true }
     );
 
-    res.json({ 
-      message: 'Payment details updated successfully', 
+    res.json({
+      message: 'Payment details updated successfully',
       invoice: {
         invoiceNumber: invoice.invoiceNumber,
         paymentMethod: invoice.paymentMethod,
@@ -621,20 +611,20 @@ router.patch('/:invoiceNumber/payment', async (req, res) => {
 
 // Update usage reading for an existing invoice
 router.patch('/:invoiceNumber/usage', async (req, res) => {
-  console.log(`📊 Usage update route hit: ${req.params.invoiceNumber}`);
   try {
     const { invoiceNumber } = req.params;
     const { usageReading } = req.body;
 
-    const invoice = await Invoice.findOneAndUpdate(
+    const found = await store.locate(invoiceNumber, { projection: { _id: 1 } });
+    if (!found) {
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+
+    const invoice = await found.Model.findOneAndUpdate(
       { invoiceNumber },
       { usageReading },
       { new: true, runValidators: true }
     );
-
-    if (!invoice) {
-      return res.status(404).json({ error: 'Invoice not found' });
-    }
 
     res.json({
       message: 'Usage reading updated successfully',
@@ -653,12 +643,16 @@ router.patch('/:invoiceNumber/usage', async (req, res) => {
 
 // Mark invoice as pending/paid
 router.patch('/:invoiceNumber/pending', async (req, res) => {
-  console.log(`⏳ Pending update route hit: ${req.params.invoiceNumber}`);
   try {
     const { invoiceNumber } = req.params;
     const { pendingAmount, isPending } = req.body;
 
-    const invoice = await Invoice.findOneAndUpdate(
+    const found = await store.locate(invoiceNumber, { projection: { _id: 1 } });
+    if (!found) {
+      return res.status(404).json({ error: 'Invoice not found' });
+    }
+
+    const invoice = await found.Model.findOneAndUpdate(
       { invoiceNumber },
       {
         pendingAmount: pendingAmount || 0,
@@ -666,10 +660,6 @@ router.patch('/:invoiceNumber/pending', async (req, res) => {
       },
       { new: true }
     );
-
-    if (!invoice) {
-      return res.status(404).json({ error: 'Invoice not found' });
-    }
 
     res.json({
       message: 'Pending status updated successfully',
@@ -683,14 +673,13 @@ router.patch('/:invoiceNumber/pending', async (req, res) => {
 
 // Delete invoice by invoiceNumber
 router.delete('/delete/:invoiceNumber', async (req, res) => {
-  console.log(`🗑️ Delete route hit: ${req.params.invoiceNumber}`);
   try {
-    const result = await Invoice.findOneAndDelete({ invoiceNumber: req.params.invoiceNumber });
-
-    if (!result) {
+    const found = await store.locate(req.params.invoiceNumber, { projection: { _id: 1 } });
+    if (!found) {
       return res.status(404).json({ error: 'Invoice not found' });
     }
 
+    await found.Model.deleteOne({ _id: found.invoice._id });
     res.json({ message: 'Invoice deleted successfully' });
   } catch (error) {
     console.error('Error deleting invoice:', error);

@@ -232,5 +232,14 @@ invoiceSchema.index({ paymentMethod: 1 });
 invoiceSchema.index({ customerGST: 1 });
 invoiceSchema.index({ 'paymentDetails.onlineReference': 1 });
 invoiceSchema.index({ isPending: 1 });
+// Added for speed: list page sorts by createdAt, usage lookups filter by car + date
+invoiceSchema.index({ createdAt: -1 });
+invoiceSchema.index({ carNumber: 1, invoiceDate: -1 });
 
-module.exports = mongoose.model('Invoice', invoiceSchema);
+// Legacy model: the original single "invoices" collection. Existing bills stay here unchanged.
+// New bills are stored in year-wise collections (invoices_2026, invoices_2027, ...) that use
+// this same schema - see services/invoiceStore.js
+const Invoice = mongoose.model('Invoice', invoiceSchema);
+
+module.exports = Invoice;
+module.exports.invoiceSchema = invoiceSchema;
