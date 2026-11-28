@@ -21,35 +21,11 @@ function projectionFor(req) {
   return req.query.fields === 'summary' ? SUMMARY_FIELDS : null;
 }
 
-function escapeRegex(text) {
-  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function containsInsensitive(text) {
-  return { $regex: escapeRegex(text.trim()), $options: 'i' };
-}
+const { containsInsensitive, buildListFilter: buildFilterFor } = require('../services/queryHelpers');
 
 // Optional filters for /list (used by the customer list search instead of downloading every invoice)
 function buildListFilter(query) {
-  const filter = {};
-  if (query.name && query.name.trim()) filter.customerName = containsInsensitive(query.name);
-  if (query.phone && query.phone.trim()) filter.customerPhone = containsInsensitive(query.phone);
-  if (query.carNumber && query.carNumber.trim()) filter.carNumber = containsInsensitive(query.carNumber);
-  if (query.date && /^\d{4}-\d{2}-\d{2}$/.test(query.date)) {
-    const start = new Date(`${query.date}T00:00:00.000Z`);
-    const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
-    filter.invoiceDate = { $gte: start, $lt: end };
-  } else if (/^\d{4}-\d{2}-\d{2}$/.test(query.from || '') || /^\d{4}-\d{2}-\d{2}$/.test(query.to || '')) {
-    // Date range (inclusive, whole days in UTC), e.g. ?from=2026-11-01&to=2026-11-30
-    filter.invoiceDate = {};
-    if (/^\d{4}-\d{2}-\d{2}$/.test(query.from || '')) {
-      filter.invoiceDate.$gte = new Date(`${query.from}T00:00:00.000Z`);
-    }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(query.to || '')) {
-      filter.invoiceDate.$lt = new Date(new Date(`${query.to}T00:00:00.000Z`).getTime() + 24 * 60 * 60 * 1000);
-    }
-  }
-  return filter;
+  return buildFilterFor(query, 'invoiceDate');
 }
 
 // === SPECIFIC ROUTES FIRST (before parameter routes) ===
