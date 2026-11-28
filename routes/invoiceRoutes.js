@@ -39,6 +39,15 @@ function buildListFilter(query) {
     const start = new Date(`${query.date}T00:00:00.000Z`);
     const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
     filter.invoiceDate = { $gte: start, $lt: end };
+  } else if (/^\d{4}-\d{2}-\d{2}$/.test(query.from || '') || /^\d{4}-\d{2}-\d{2}$/.test(query.to || '')) {
+    // Date range (inclusive, whole days in UTC), e.g. ?from=2026-11-01&to=2026-11-30
+    filter.invoiceDate = {};
+    if (/^\d{4}-\d{2}-\d{2}$/.test(query.from || '')) {
+      filter.invoiceDate.$gte = new Date(`${query.from}T00:00:00.000Z`);
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(query.to || '')) {
+      filter.invoiceDate.$lt = new Date(new Date(`${query.to}T00:00:00.000Z`).getTime() + 24 * 60 * 60 * 1000);
+    }
   }
   return filter;
 }
@@ -106,6 +115,7 @@ router.get('/regular-customers', async (req, res) => {
 //   ?page=1&limit=15        paginated (limit=all for everything)
 //   &fields=summary         only the fields list screens need
 //   &name=&phone=&date=&carNumber=   optional search filters
+//   &from=YYYY-MM-DD&to=YYYY-MM-DD   optional invoice date range (revenue page)
 router.get('/list', async (req, res) => {
   try {
     const page = parseInt(req.query.page) || 1;
