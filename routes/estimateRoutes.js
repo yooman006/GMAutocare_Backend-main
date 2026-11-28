@@ -55,10 +55,22 @@ function buildEstimateFields(body) {
   });
   const itemsTotal = round2(items.reduce((sum, i) => sum + i.totalAmount, 0));
   const servicesTotal = round2(services.reduce((sum, s) => sum + s.totalAmount, 0));
+  const grandTotal = round2(itemsTotal + servicesTotal);
   const reading = body.usageReading === '' || body.usageReading === null || body.usageReading === undefined
     ? null : Number(body.usageReading);
 
+  // Payment method works like on a bill: cash / online = full amount, both = split given by the user
+  const paymentMethod = ['cash', 'online', 'both'].includes(body.paymentMethod) ? body.paymentMethod : 'cash';
+  const pd = body.paymentDetails || {};
+  const paymentDetails = {
+    cashAmount: paymentMethod === 'cash' ? grandTotal : paymentMethod === 'both' ? round2(pd.cashAmount) : 0,
+    onlineAmount: paymentMethod === 'online' ? grandTotal : paymentMethod === 'both' ? round2(pd.onlineAmount) : 0,
+    onlineReference: paymentMethod === 'cash' ? null : emptyToNull(pd.onlineReference)
+  };
+
   return {
+    paymentMethod,
+    paymentDetails,
     customerName: body.customerName,
     customerPhone: emptyToNull(body.customerPhone),
     carModel: emptyToNull(body.carModel),
@@ -69,7 +81,7 @@ function buildEstimateFields(body) {
     services,
     itemsTotal,
     servicesTotal,
-    grandTotal: round2(itemsTotal + servicesTotal)
+    grandTotal
   };
 }
 
@@ -77,6 +89,12 @@ function validate(fields) {
   if (!fields.customerName || !String(fields.customerName).trim()) return 'Customer name is required';
   if (isNaN(fields.estimateDate.getTime())) return 'A valid estimate date is required';
   if (!fields.items.length && !fields.services.length) return 'Add at least one tyre or service';
+  if (fields.paymentMethod === 'both') {
+    const { cashAmount, onlineAmount } = fields.paymentDetails;
+    if (cashAmount < 0 || onlineAmount < 0 || Math.abs(cashAmount + onlineAmount - fields.grandTotal) > 0.01) {
+      return `Cash + online amounts must equal the total: ${fields.grandTotal.toFixed(2)}`;
+    }
+  }
   return null;
 }
 
