@@ -26,7 +26,8 @@ router.get('/expenses', async (req, res) => {
 
     const expenses = await Expense.find(query)
       .sort({ date: -1, createdAt: -1 })
-      .limit(100);
+      .limit(100)
+      .lean();
 
     res.json({
       success: true,

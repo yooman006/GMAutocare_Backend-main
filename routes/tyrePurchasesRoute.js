@@ -3,7 +3,11 @@ const express = require('express');
 const router = express.Router();
 const TyrePurchase = require('../models/TyrePurchase');
 const Tire = require('../models/Tire');
-const Invoice = require('../models/Invoice');
+const invoiceStore = require('../services/invoiceStore');
+
+function escapeRegex(text) {
+    return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 // Create a new tyre purchase
 router.post('/', async (req, res) => {
@@ -67,7 +71,7 @@ router.get('/recent', async (req, res) => {
 
         // Search filter
         if (req.query.search) {
-            const searchRegex = new RegExp(req.query.search, 'i');
+            const searchRegex = new RegExp(escapeRegex(req.query.search), 'i');
             query.$or = [
                 { billNo: searchRegex },
                 { tyreSize: searchRegex },
@@ -90,7 +94,8 @@ router.get('/recent', async (req, res) => {
             TyrePurchase.find(query)
                 .sort({ createdAt: -1 })
                 .skip(skip)
-                .limit(limit),
+                .limit(limit)
+                .lean(),
             TyrePurchase.countDocuments(query)
         ]);
 
@@ -119,72 +124,79 @@ router.get('/stock-levels', async (req, res) => {
         const month = req.query.month;
         const search = req.query.search || '';
 
-        // Build date filter for monthly sales
-        let dateFilter = {};
+        // Month filter for "monthly sold" (optional ?year=, defaults to the current year)
+        let monthRange = null;
         if (month) {
-            const year = new Date().getFullYear();
-            const startDate = new Date(year, month - 1, 1);
-            const endDate = new Date(year, month, 1);
-            
-            dateFilter = {
-                invoiceDate: {
-                    $gte: startDate,
-                    $lt: endDate
-                }
+            const year = parseInt(req.query.year) || new Date().getFullYear();
+            monthRange = {
+                start: new Date(year, month - 1, 1),
+                end: new Date(year, month, 1)
             };
         }
 
-        // Get all sold items from invoices
-        const [monthlySales, allTimeSales] = await Promise.all([
-            // Monthly sales
-            Invoice.aggregate([
-                { $match: dateFilter },
+        // Sold quantities from invoices (original collection + all year collections).
+        // Only the needed fields are read, and the month + all-time totals come from ONE pass.
+        const salesRows = await invoiceStore.aggregateAll(
+            [
+                { $match: { 'items.0': { $exists: true } } },
+                { $project: { invoiceDate: 1, 'items.dimension': 1, 'items.pattern': 1, 'items.quantity': 1 } }
+            ],
+            [
                 { $unwind: '$items' },
-                { 
-                    $group: { 
-                        _id: {
-                            dimension: '$items.dimension',
-                            pattern: '$items.pattern',
-                            brand: '$items.brand'
-                        },
-                        quantity: { $sum: '$items.quantity' }
+                {
+                    $group: {
+                        _id: { dimension: '$items.dimension', pattern: '$items.pattern' },
+                        quantity: { $sum: '$items.quantity' },
+                        monthlyQuantity: {
+                            $sum: monthRange
+                                ? {
+                                    $cond: [
+                                        { $and: [
+                                            { $gte: ['$invoiceDate', monthRange.start] },
+                                            { $lt: ['$invoiceDate', monthRange.end] }
+                                        ] },
+                                        '$items.quantity',
+                                        0
+                                    ]
+                                }
+                                : '$items.quantity'
+                        }
                     }
-                },
-                { $match: { quantity: { $gt: 0 } } }
-            ]),
-            // All-time sales
-            Invoice.aggregate([
-                { $unwind: '$items' },
-                { 
-                    $group: { 
-                        _id: {
-                            dimension: '$items.dimension',
-                            pattern: '$items.pattern',
-                            brand: '$items.brand'
-                        },
-                        quantity: { $sum: '$items.quantity' }
-                    }
-                },
-                { $match: { quantity: { $gt: 0 } } }
-            ])
-        ]);
+                }
+            ]
+        );
+
+        const salesKey = (dimension, pattern) => `${dimension}\u0000${pattern}`;
+        const allTimeSales = new Map();
+        const monthlySales = new Map();
+        let totalAllTimeSold = 0;
+        let totalMonthlySold = 0;
+        salesRows.forEach(row => {
+            const key = salesKey(row._id.dimension, row._id.pattern);
+            if (row.quantity > 0) {
+                allTimeSales.set(key, row.quantity);
+                totalAllTimeSold += row.quantity;
+            }
+            if (row.monthlyQuantity > 0) {
+                monthlySales.set(key, row.monthlyQuantity);
+                totalMonthlySold += row.monthlyQuantity;
+            }
+        });
 
         // Get tires that are either sold OR in stock
+        const soldPairs = salesRows
+            .filter(row => row.quantity > 0)
+            .map(row => ({ dimension: row._id.dimension, pattern: row._id.pattern }));
         let tireQuery = {
             $or: [
                 { stock: { $gt: 0 } }, // Tires with stock
-                { // Tires that have been sold (we'll match these by dimension/pattern)
-                    $or: allTimeSales.map(sale => ({
-                        dimension: sale._id.dimension,
-                        pattern: sale._id.pattern
-                    }))
-                }
+                ...(soldPairs.length ? [{ $or: soldPairs }] : [])
             ]
         };
 
         // Add search filter if provided
         if (search) {
-            const searchRegex = new RegExp(search, 'i');
+            const searchRegex = new RegExp(escapeRegex(search), 'i');
             tireQuery = {
                 $and: [
                     tireQuery,
@@ -199,43 +211,31 @@ router.get('/stock-levels', async (req, res) => {
             };
         }
 
-        const [relevantTires, totalRelevantTires, allRelevantTires] = await Promise.all([
-            Tire.find(tireQuery).skip(skip).limit(limit),
+        const [relevantTires, totalRelevantTires, stockTotals] = await Promise.all([
+            Tire.find(tireQuery).skip(skip).limit(limit).lean(),
             Tire.countDocuments(tireQuery),
-            Tire.find(tireQuery) // Get ALL relevant tires for totals calculation
+            Tire.aggregate([
+                { $match: tireQuery },
+                { $group: { _id: null, stock: { $sum: '$stock' } } }
+            ])
         ]);
 
         // Combine data for current page
-        const combinedData = await Promise.all(
-            relevantTires.map(async (tire) => {
-                const monthlySale = monthlySales.find(item => 
-                    item._id.dimension === tire.dimension && 
-                    item._id.pattern === tire.pattern
-                );
-                
-                const allTimeSale = allTimeSales.find(item => 
-                    item._id.dimension === tire.dimension && 
-                    item._id.pattern === tire.pattern
-                );
+        const combinedData = relevantTires.map(tire => {
+            const key = salesKey(tire.dimension, tire.pattern);
+            const allTimeSold = allTimeSales.get(key) || 0;
+            return {
+                dimension: tire.dimension,
+                pattern: tire.pattern,
+                brand: tire.materialCode || 'N/A',
+                stock: tire.stock,
+                monthlySold: monthlySales.get(key) || 0,
+                allTimeSold,
+                status: allTimeSold ? 'sold' : (tire.stock > 0 ? 'in_stock' : 'out_of_stock')
+            };
+        });
 
-                return {
-                    dimension: tire.dimension,
-                    pattern: tire.pattern,
-                    brand: tire.materialCode || 'N/A',
-                    stock: tire.stock,
-                    monthlySold: monthlySale ? monthlySale.quantity : 0,
-                    allTimeSold: allTimeSale ? allTimeSale.quantity : 0,
-                    status: allTimeSale ? 'sold' : (tire.stock > 0 ? 'in_stock' : 'out_of_stock')
-                };
-            })
-        );
-
-        // Calculate totals across ALL relevant tires (not just current page)
-        const totalMonthlySold = monthlySales.reduce((sum, item) => sum + item.quantity, 0);
-        const totalAllTimeSold = allTimeSales.reduce((sum, item) => sum + item.quantity, 0);
-        
-        // Calculate stock on hand across ALL relevant tires
-        const totalStockOnHand = allRelevantTires.reduce((sum, tire) => sum + tire.stock, 0);
+        const totalStockOnHand = stockTotals[0]?.stock || 0;
 
         res.json({
             data: combinedData,
@@ -262,36 +262,6 @@ router.get('/stock-levels', async (req, res) => {
         });
     }
 });
-
-async function getSoldQuantity(dimension, pattern, month) {
-    const match = {
-        'items.dimension': dimension,
-        'items.pattern': pattern
-    };
-
-    if (month) {
-        const year = new Date().getFullYear();
-        const startDate = new Date(year, month - 1, 1);
-        const endDate = new Date(year, month, 1);
-
-        match.date = {
-            $gte: startDate,
-            $lt: endDate
-        };
-    }
-
-    const result = await Invoice.aggregate([
-        { $unwind: '$items' },
-        { $match: match },
-        {
-            $group: {
-                _id: null,
-                totalSold: { $sum: '$items.quantity' }
-            }
-        }
-    ]);
-    return result.length > 0 ? result[0].totalSold : 0;
-}
 
 
 // Get purchase by ID

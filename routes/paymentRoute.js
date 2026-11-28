@@ -61,7 +61,7 @@ router.get('/', async (req, res) => {
             };
         }
         
-        const payments = await Payment.find(query).sort({ date: -1 });
+        const payments = await Payment.find(query).sort({ date: -1 }).lean();
         res.json({ success: true, payments });
     } catch (error) {
         console.error('Error fetching payments:', error);
