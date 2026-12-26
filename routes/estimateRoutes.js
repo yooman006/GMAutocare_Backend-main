@@ -12,7 +12,7 @@ const { buildListFilter } = require('../services/queryHelpers');
 
 const SUMMARY_FIELDS = {
   estimateNumber: 1, customerName: 1, customerPhone: 1, carModel: 1, carNumber: 1,
-  usageReading: 1, estimateDate: 1, grandTotal: 1, createdAt: 1
+  usageReading: 1, estimateDate: 1, grandTotal: 1, createdAt: 1, isPending: 1, pendingAmount: 1
 };
 
 const MAX_NUMBER_ATTEMPTS = 3;
@@ -117,13 +117,18 @@ router.get('/next-number', async (req, res) => {
 });
 
 // List estimates: ?page=1&limit=15 (limit=all for everything), &fields=summary,
-// &name=&phone=&carNumber=&date=  or  &from=&to=
+// &name=&phone=&carNumber=&date=  or  &from=&to=,  &pending=true for pending estimates only
 router.get('/list', async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page) || 1, 1);
     const limit = req.query.limit === 'all' ? null : parseInt(req.query.limit) || 15;
     const skip = limit ? (page - 1) * limit : 0;
     const filter = buildListFilter(req.query, 'estimateDate');
+    if (req.query.pending === 'true') {
+      // Same rule as the billing pending list
+      filter.isPending = true;
+      filter.pendingAmount = { $gt: 0 };
+    }
     const projection = req.query.fields === 'summary' ? SUMMARY_FIELDS : null;
 
     const [estimates, total] = await Promise.all([
@@ -207,6 +212,24 @@ router.put('/update/:estimateNumber', async (req, res) => {
     res.json({ message: 'Estimate updated successfully', estimate });
   } catch (error) {
     sendError(res, error, 'Failed to update estimate');
+  }
+});
+
+// Mark estimate as pending / paid (same as PATCH /api/invoices/:invoiceNumber/pending)
+router.patch('/:estimateNumber/pending', async (req, res) => {
+  try {
+    const found = await store.locate(req.params.estimateNumber, { projection: { _id: 1 } });
+    if (!found) return res.status(404).json({ error: 'Estimate not found' });
+
+    const amount = Math.max(round2(req.body.pendingAmount), 0);
+    const estimate = await found.Model.findOneAndUpdate(
+      { estimateNumber: req.params.estimateNumber },
+      { pendingAmount: amount, isPending: Boolean(req.body.isPending) && amount > 0 },
+      { new: true }
+    );
+    res.json({ message: 'Pending status updated successfully', estimate });
+  } catch (error) {
+    sendError(res, error, 'Failed to update pending status');
   }
 });
 
