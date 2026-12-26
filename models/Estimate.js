@@ -36,6 +36,9 @@ const estimateSchema = new mongoose.Schema({
     onlineAmount: { type: Number, default: 0 },
     onlineReference: { type: String, default: null }
   },
+  // Pending amount, same as on bills (set from the Estimates list)
+  pendingAmount: { type: Number, default: 0, min: 0 },
+  isPending: { type: Boolean, default: false },
   itemsTotal: { type: Number, required: true, min: 0, default: 0 },
   servicesTotal: { type: Number, required: true, min: 0, default: 0 },
   grandTotal: { type: Number, required: true, min: 0, default: 0 }
@@ -48,5 +51,6 @@ estimateSchema.index({ customerPhone: 1 });
 estimateSchema.index({ carNumber: 1 });
 estimateSchema.index({ estimateDate: -1 });
 estimateSchema.index({ createdAt: -1 });
+estimateSchema.index({ isPending: 1, createdAt: -1 });
 
 module.exports = { estimateSchema };
